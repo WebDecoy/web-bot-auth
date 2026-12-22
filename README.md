@@ -87,7 +87,8 @@ This is a Web Bot Auth implementation, not a general RFC 9421 library: no respon
 
 ## Security model
 
-- Directory URLs come from the *request under verification* — they are attacker-controlled input. The default fetch client is https-only, refuses loopback/private/link-local addresses in open mode, caps responses at 1 MiB, and does not follow redirects (draft 01 §5.5). Supplying your own `http.Client` transfers that responsibility to you.
+- Directory URLs come from the *request under verification* — they are attacker-controlled input. The default fetch client is https-only, refuses loopback/private/link-local addresses in open mode, caps responses at 1 MiB, and does not follow redirects (draft 01 §5.5). Supplying your own `http.Client` transfers the network checks and timeouts to you.
+- Memory and CPU per verifier are bounded, because the sender picks the directory and the keys in it. A directory may hold at most 128 keys, RSA keys may be at most 8192 bits, and the directory cache has a fixed size. Directories that no signature has verified against cannot displace the ones that have. Failed fetches are not cached and simultaneous fetches are not merged, so in open mode rate-limit requests in front of the verifier.
 - Verification failures never panic and never error out of `Verify`; malformed input from the network is a classification, not an exception. Both parsers are fuzzed in CI.
 - Replay defense is delegated: signatures carry nonces, and `WithNonceChecker` hands enforcement to your store (memory, Redis, ...). The default accepts any nonce within the signature's validity window, per the draft's baseline.
 

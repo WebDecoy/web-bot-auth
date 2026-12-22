@@ -19,6 +19,11 @@ const (
 	AlgRSAPSSSHA512 Algorithm = "rsa-pss-sha512"
 )
 
+// MaxRSAKeyBits is the largest RSA modulus VerifySignature accepts, the same
+// limit crypto/tls uses. Verification cost grows with the square of the key
+// size, and the key can come from whoever sent the request.
+const MaxRSAKeyBits = 8192
+
 // VerifySignature checks sig over base with the given public key.
 // Supported key types: ed25519.PublicKey and *rsa.PublicKey.
 func VerifySignature(pub crypto.PublicKey, alg Algorithm, base, sig []byte) error {
@@ -39,6 +44,9 @@ func VerifySignature(pub crypto.PublicKey, alg Algorithm, base, sig []byte) erro
 		key, ok := pub.(*rsa.PublicKey)
 		if !ok {
 			return fmt.Errorf("httpsig: algorithm %s requires an RSA key, got %T", alg, pub)
+		}
+		if key.N == nil || key.N.BitLen() > MaxRSAKeyBits {
+			return fmt.Errorf("httpsig: RSA key is missing or larger than %d bits", MaxRSAKeyBits)
 		}
 		digest := sha512.Sum512(base)
 		opts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto, Hash: crypto.SHA512}

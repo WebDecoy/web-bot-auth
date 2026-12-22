@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -24,6 +25,14 @@ const (
 	defaultStaleTTL     = 24 * time.Hour
 	defaultFetchTimeout = 10 * time.Second
 	maxDirectoryBytes   = 1 << 20 // 1 MiB
+
+	// The URL is chosen by whoever sends the request, so what one Verifier
+	// remembers is bounded in both directions: directories held, and keys
+	// per directory.
+	maxVerifiedDirectories   = 256 // each for allowlisted and open hosts
+	maxVerifiedPerOpenHost   = 8
+	maxUnverifiedDirectories = 64
+	maxDirectoryKeys         = 128
 )
 
 type directoryClient struct {
@@ -41,6 +50,10 @@ type directoryClient struct {
 type directoryEntry struct {
 	keys    []resolvedKey
 	fetched time.Time
+	// verified is when a signature last verified against keys; zero if never.
+	verified    time.Time
+	host        string
+	allowlisted bool
 }
 
 func newDirectoryClient(hc *http.Client, ttl, staleTTL time.Duration, allowlist []string, open bool, now func() time.Time) *directoryClient {
@@ -70,12 +83,11 @@ func guardedHTTPClient(open bool) *http.Client {
 			if err != nil {
 				return err
 			}
-			ip := net.ParseIP(host)
-			if ip == nil {
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
 				return fmt.Errorf("webbotauth: cannot parse dial address %q", host)
 			}
-			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-				ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			if !isGlobalAddress(ip) {
 				return fmt.Errorf("webbotauth: refusing to dial non-global address %s", ip)
 			}
 			return nil
@@ -89,6 +101,35 @@ func guardedHTTPClient(open bool) *http.Client {
 	return &http.Client{Transport: transport, Timeout: defaultFetchTimeout}
 }
 
+// nonGlobalPrefixes are special-purpose ranges the netip predicates do not
+// cover. The IPv6 entries can carry an embedded IPv4 address, so they would
+// otherwise be a way around the IPv4 checks.
+var nonGlobalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"), // carrier-grade NAT, some cloud metadata
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
+func isGlobalAddress(ip netip.Addr) bool {
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	for _, p := range nonGlobalPrefixes {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *directoryClient) permitted(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -98,19 +139,20 @@ func (d *directoryClient) permitted(rawURL string) error {
 		return fmt.Errorf("webbotauth: directory URL %q is not https", rawURL)
 	}
 	host := strings.ToLower(u.Hostname())
-	for _, allowed := range d.allowlist {
-		allowed = strings.ToLower(allowed)
-		if host == allowed {
-			return nil
-		}
-		if strings.HasPrefix(allowed, ".") && strings.HasSuffix(host, allowed) {
-			return nil
-		}
-	}
-	if d.open {
+	if d.open || d.allowlisted(host) {
 		return nil
 	}
 	return fmt.Errorf("webbotauth: directory host %q is not on the allowlist", host)
+}
+
+func (d *directoryClient) allowlisted(host string) bool {
+	for _, allowed := range d.allowlist {
+		allowed = strings.ToLower(allowed)
+		if host == allowed || (strings.HasPrefix(allowed, ".") && strings.HasSuffix(host, allowed)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *directoryClient) keys(ctx context.Context, rawURL string) ([]resolvedKey, error) {
@@ -140,9 +182,72 @@ func (d *directoryClient) keys(ctx context.Context, rawURL string) ([]resolvedKe
 	}
 
 	d.mu.Lock()
-	d.cache[rawURL] = &directoryEntry{keys: keys, fetched: now}
+	d.storeLocked(rawURL, &directoryEntry{keys: keys, fetched: now})
 	d.mu.Unlock()
 	return keys, nil
+}
+
+// storeLocked caches a fetched directory. A directory no signature has verified
+// against only competes with others like it, so requests that prove nothing
+// cannot displace the keys of agents that have. Caller holds d.mu.
+func (d *directoryClient) storeLocked(rawURL string, entry *directoryEntry) {
+	if u, err := url.Parse(rawURL); err == nil {
+		entry.host = strings.ToLower(u.Hostname())
+		entry.allowlisted = d.allowlisted(entry.host)
+	}
+	if held := d.cache[rawURL]; held != nil {
+		entry.verified = held.verified
+	} else {
+		d.makeRoomLocked(maxUnverifiedDirectories, func(e *directoryEntry) bool { return e.verified.IsZero() })
+	}
+	d.cache[rawURL] = entry
+}
+
+// markVerified records that a request passed every check against rawURL's keys.
+//
+// Hosts on the operator's allowlist and hosts anyone may name (open mode) are
+// held separately, and one open-mode host holds only a few entries. Otherwise a
+// single signer could fill the cache with spellings of its own URL.
+func (d *directoryClient) markVerified(rawURL string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry := d.cache[rawURL]
+	if entry == nil {
+		return
+	}
+	if entry.verified.IsZero() {
+		if !entry.allowlisted {
+			d.makeRoomLocked(maxVerifiedPerOpenHost, func(e *directoryEntry) bool {
+				return !e.verified.IsZero() && !e.allowlisted && e.host == entry.host
+			})
+		}
+		d.makeRoomLocked(maxVerifiedDirectories, func(e *directoryEntry) bool {
+			return !e.verified.IsZero() && e.allowlisted == entry.allowlisted
+		})
+	}
+	entry.verified = d.now()
+}
+
+// makeRoomLocked drops the longest-unused entry of a group that is full.
+// Caller holds d.mu.
+func (d *directoryClient) makeRoomLocked(limit int, inGroup func(*directoryEntry) bool) {
+	count, oldest := 0, ""
+	var oldestAt time.Time
+	for u, e := range d.cache {
+		if !inGroup(e) {
+			continue
+		}
+		at := e.verified
+		if at.IsZero() {
+			at = e.fetched
+		}
+		if count++; count == 1 || at.Before(oldestAt) {
+			oldest, oldestAt = u, at
+		}
+	}
+	if count >= limit {
+		delete(d.cache, oldest)
+	}
 }
 
 func (d *directoryClient) fetch(ctx context.Context, rawURL string) ([]resolvedKey, error) {
@@ -188,6 +293,9 @@ func (d *directoryClient) fetch(ctx context.Context, rawURL string) ([]resolvedK
 		set, err := ParseKeySet(body)
 		if err != nil {
 			return nil, err
+		}
+		if len(set.Keys) > maxDirectoryKeys {
+			return nil, fmt.Errorf("webbotauth: directory %q has more than %d keys", current, maxDirectoryKeys)
 		}
 		return set.resolve(), nil
 	}

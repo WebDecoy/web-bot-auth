@@ -384,6 +384,9 @@ func (v *Verifier) verifyCandidate(ctx context.Context, req *httpsig.Request, m 
 			return fmt.Errorf("nonce rejected: %w", err)
 		}
 	}
+	if directory != "" {
+		v.directories.markVerified(directory)
+	}
 	return nil
 }
 

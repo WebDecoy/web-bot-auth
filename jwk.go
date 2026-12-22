@@ -56,10 +56,16 @@ func (k *JWK) PublicKey() (crypto.PublicKey, error) {
 		if len(n) == 0 || len(e) == 0 || len(e) > 8 {
 			return nil, fmt.Errorf("webbotauth: invalid RSA key material")
 		}
-		return &rsa.PublicKey{
-			N: new(big.Int).SetBytes(n),
-			E: int(new(big.Int).SetBytes(e).Int64()),
-		}, nil
+		modulus, exponent := new(big.Int).SetBytes(n), new(big.Int).SetBytes(e)
+		if modulus.BitLen() > httpsig.MaxRSAKeyBits {
+			return nil, fmt.Errorf("webbotauth: RSA key larger than %d bits", httpsig.MaxRSAKeyBits)
+		}
+		// crypto/rsa accepts exponents up to 2^31-1; anything larger would
+		// not fit an int on every platform.
+		if exponent.BitLen() > 31 {
+			return nil, fmt.Errorf("webbotauth: RSA exponent too large")
+		}
+		return &rsa.PublicKey{N: modulus, E: int(exponent.Int64())}, nil
 	default:
 		return nil, fmt.Errorf("webbotauth: unsupported kty %q", k.Kty)
 	}
