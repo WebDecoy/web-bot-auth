@@ -91,6 +91,10 @@ This is a Web Bot Auth implementation, not a general RFC 9421 library: no respon
 - Verification failures never panic and never error out of `Verify`; malformed input from the network is a classification, not an exception. Both parsers are fuzzed in CI.
 - Replay defense is delegated: signatures carry nonces, and `WithNonceChecker` hands enforcement to your store (memory, Redis, ...). The default accepts any nonce within the signature's validity window, per the draft's baseline.
 
+## Reporting a vulnerability
+
+Please report security problems privately. See [SECURITY.md](SECURITY.md).
+
 ## License
 
 Apache 2.0. Portions ported from [`cloudflare/web-bot-auth`](https://github.com/cloudflare/web-bot-auth) (Apache 2.0) — see `NOTICE`. Test vectors copied verbatim from that repository.
