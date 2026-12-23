@@ -126,8 +126,9 @@ func WithOpenDirectories() Option {
 }
 
 // WithHTTPClient replaces the directory fetch client. The caller then owns
-// SSRF policy: the built-in non-global address guard applies only to the
-// default client.
+// SSRF policy and connection limits: the built-in guards apply only to the
+// default client. A fetch is abandoned after 10 seconds whatever the client's
+// own timeout.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *verifierConfig) { c.httpClient = hc }
 }
@@ -227,6 +228,11 @@ func RequestFromHTTP(r *http.Request, opts ...RequestOption) *httpsig.Request {
 	return req
 }
 
+// maxSignatures is the most Web Bot Auth signatures one request may carry.
+// Each can name its own directory, so this also caps the fetches one request
+// can cause.
+const maxSignatures = 4
+
 // Verify checks an inbound request for Web Bot Auth signatures. It never
 // returns an error for untrusted input — every failure mode is a Result;
 // treat StatusInvalid as a detection signal, not a transport error.
@@ -268,12 +274,20 @@ func (v *Verifier) Verify(ctx context.Context, req *httpsig.Request) *Result {
 		}
 	}
 
+	var candidates []*httpsig.SignatureMember
 	for i := range members {
-		m := &members[i]
-		if tag, ok := m.Tag(); !ok || tag != Tag {
-			continue
+		if tag, ok := members[i].Tag(); ok && tag == Tag {
+			candidates = append(candidates, &members[i])
 		}
-		res.Signatures++
+	}
+	res.Signatures = len(candidates)
+	if len(candidates) > maxSignatures {
+		res.Status = StatusInvalid
+		res.Errors = append(res.Errors, fmt.Errorf("webbotauth: request carries %d signatures, more than the %d allowed", len(candidates), maxSignatures))
+		return res
+	}
+
+	for _, m := range candidates {
 		if err := v.verifyCandidate(ctx, req, m, sigs, agents, len(agentValues) > 0, res); err != nil {
 			res.Errors = append(res.Errors, fmt.Errorf("%s: %w", m.Label, err))
 			continue

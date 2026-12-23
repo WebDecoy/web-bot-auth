@@ -5,19 +5,37 @@ import (
 	"strings"
 )
 
+// maxComponents is the most components one signature may cover. Real signers
+// cover a handful.
+const maxComponents = 32
+
 // SignatureBase constructs the RFC 9421 signature base (section 2.5) for one
 // signature member over the given request. The @signature-params line uses
 // the member's raw Signature-Input text verbatim, reproducing exactly what
 // the signer covered.
+//
+// The base is built before any key is known, from a component list the sender
+// wrote, so its size must stay in proportion to the request: a component may
+// appear once (RFC 9421 section 2 requires that too), and each dictionary
+// header is parsed once.
 func SignatureBase(req *Request, m *SignatureMember) ([]byte, error) {
+	if len(m.Components) > maxComponents {
+		return nil, fmt.Errorf("httpsig: signature covers more than %d components", maxComponents)
+	}
 	var b strings.Builder
+	seen := make(map[string]bool, len(m.Components))
+	dicts := make(map[string][]DictMember)
 	for i := range m.Components {
 		c := &m.Components[i]
 		id, err := serializeComponentID(c)
 		if err != nil {
 			return nil, err
 		}
-		val, err := componentValue(req, c)
+		if seen[id] {
+			return nil, fmt.Errorf("httpsig: component %s is covered more than once", id)
+		}
+		seen[id] = true
+		val, err := componentValue(req, c, dicts)
 		if err != nil {
 			return nil, err
 		}
@@ -43,7 +61,7 @@ func serializeComponentID(c *Component) (string, error) {
 	return id + params, nil
 }
 
-func componentValue(req *Request, c *Component) (string, error) {
+func componentValue(req *Request, c *Component, dicts map[string][]DictMember) (string, error) {
 	name := strings.ToLower(c.Name)
 	if strings.HasPrefix(name, "@") {
 		if len(c.Params) > 0 {
@@ -55,6 +73,9 @@ func componentValue(req *Request, c *Component) (string, error) {
 	// Auth profile is key="..." (RFC 9421 section 2.1.2: structured-field
 	// dictionary member extraction), used for Signature-Agent.
 	var dictKey string
+	if len(c.Params) > 1 {
+		return "", fmt.Errorf("httpsig: component %q has more than one parameter", name)
+	}
 	for _, p := range c.Params {
 		if p.Key != "key" {
 			return "", fmt.Errorf("httpsig: component parameter %q on %q is not supported", p.Key, name)
@@ -70,7 +91,7 @@ func componentValue(req *Request, c *Component) (string, error) {
 		return "", fmt.Errorf("httpsig: covered header %q not present in request", name)
 	}
 	if dictKey != "" {
-		return dictMemberValue(values, name, dictKey)
+		return dictMemberValue(values, name, dictKey, dicts)
 	}
 	return canonicalFieldValue(values), nil
 }
@@ -86,10 +107,14 @@ func canonicalFieldValue(values []string) string {
 	return strings.Join(out, ", ")
 }
 
-func dictMemberValue(values []string, header, key string) (string, error) {
-	dict, err := parseDictionary(strings.Join(values, ", "))
-	if err != nil {
-		return "", fmt.Errorf("httpsig: header %q is not a valid dictionary: %w", header, err)
+func dictMemberValue(values []string, header, key string, dicts map[string][]DictMember) (string, error) {
+	dict, ok := dicts[header]
+	if !ok {
+		var err error
+		if dict, err = parseDictionary(strings.Join(values, ", ")); err != nil {
+			return "", fmt.Errorf("httpsig: header %q is not a valid dictionary: %w", header, err)
+		}
+		dicts[header] = dict
 	}
 	for i := range dict {
 		if dict[i].Key == key {

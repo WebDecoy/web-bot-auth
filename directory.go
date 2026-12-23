@@ -33,6 +33,13 @@ const (
 	maxVerifiedPerOpenHost   = 8
 	maxUnverifiedDirectories = 64
 	maxDirectoryKeys         = 128
+
+	maxDirectoryURLBytes = 2048
+
+	// A failed fetch is not repeated for this long (or the cache TTL, if that
+	// is shorter), so an unanswering URL costs one fetch, not one per request.
+	failureTTL            = 30 * time.Second
+	maxRememberedFailures = 256
 )
 
 type directoryClient struct {
@@ -43,8 +50,24 @@ type directoryClient struct {
 	open      bool
 	now       func() time.Time
 
-	mu    sync.Mutex
-	cache map[string]*directoryEntry
+	mu       sync.Mutex
+	cache    map[string]*directoryEntry
+	failures map[string]fetchFailure
+	inflight map[string]*directoryFetch
+}
+
+type fetchFailure struct {
+	err error
+	at  time.Time
+}
+
+// directoryFetch is one fetch shared by every request waiting on its URL.
+type directoryFetch struct {
+	done    chan struct{} // closed once keys and err are set
+	cancel  context.CancelFunc
+	waiters int // guarded by directoryClient.mu
+	keys    []resolvedKey
+	err     error
 }
 
 type directoryEntry struct {
@@ -68,6 +91,8 @@ func newDirectoryClient(hc *http.Client, ttl, staleTTL time.Duration, allowlist 
 		open:      open,
 		now:       now,
 		cache:     make(map[string]*directoryEntry),
+		failures:  make(map[string]fetchFailure),
+		inflight:  make(map[string]*directoryFetch),
 	}
 }
 
@@ -97,6 +122,11 @@ func guardedHTTPClient(open bool) *http.Client {
 		DialContext:           dialer.DialContext,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 5 * time.Second,
+		// The zero values keep a connection to every host ever named.
+		MaxIdleConns:           16,
+		MaxIdleConnsPerHost:    1,
+		IdleConnTimeout:        30 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
 	}
 	return &http.Client{Transport: transport, Timeout: defaultFetchTimeout}
 }
@@ -131,6 +161,9 @@ func isGlobalAddress(ip netip.Addr) bool {
 }
 
 func (d *directoryClient) permitted(rawURL string) error {
+	if len(rawURL) > maxDirectoryURLBytes {
+		return fmt.Errorf("webbotauth: directory URL is longer than %d bytes", maxDirectoryURLBytes)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("webbotauth: invalid directory URL: %w", err)
@@ -168,23 +201,102 @@ func (d *directoryClient) keys(ctx context.Context, rawURL string) ([]resolvedKe
 		d.mu.Unlock()
 		return keys, nil
 	}
+	if f, ok := d.failures[rawURL]; ok {
+		if now.Sub(f.at) < min(failureTTL, d.ttl) {
+			d.mu.Unlock()
+			return d.staleOr(entry, now, f.err)
+		}
+		delete(d.failures, rawURL)
+	}
+	f := d.inflight[rawURL]
+	if f == nil {
+		f = d.startFetchLocked(ctx, rawURL)
+	}
+	f.waiters++
 	d.mu.Unlock()
 
-	keys, err := d.fetch(ctx, rawURL)
-	if err != nil {
-		// Serve stale on fetch failure, bounded by staleTTL.
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return d.staleOr(entry, now, f.err)
+		}
+		return f.keys, nil
+	case <-ctx.Done():
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		if entry != nil && now.Sub(entry.fetched) < d.staleTTL {
-			return entry.keys, nil
+		if f.waiters--; f.waiters == 0 {
+			// Nobody wants the answer any more: stop, and let the next
+			// request start afresh rather than join a canceled fetch.
+			f.cancel()
+			if d.inflight[rawURL] == f {
+				delete(d.inflight, rawURL)
+			}
 		}
-		return nil, err
+		return d.staleOr(entry, now, fmt.Errorf("webbotauth: directory fetch %q: %w", rawURL, ctx.Err()))
 	}
+}
 
-	d.mu.Lock()
-	d.storeLocked(rawURL, &directoryEntry{keys: keys, fetched: now})
-	d.mu.Unlock()
-	return keys, nil
+// staleOr serves the last good keys when a refresh fails, bounded by staleTTL.
+func (d *directoryClient) staleOr(entry *directoryEntry, now time.Time, err error) ([]resolvedKey, error) {
+	if entry != nil && now.Sub(entry.fetched) < d.staleTTL {
+		return entry.keys, nil
+	}
+	return nil, err
+}
+
+// startFetchLocked fetches rawURL for every request that asks while it runs.
+// It outlives the request that started it only while another one is waiting.
+// Caller holds d.mu.
+func (d *directoryClient) startFetchLocked(ctx context.Context, rawURL string) *directoryFetch {
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultFetchTimeout)
+	f := &directoryFetch{done: make(chan struct{}), cancel: cancel}
+	d.inflight[rawURL] = f
+	go func() {
+		defer cancel()
+		keys, err := d.fetchRecovered(fetchCtx, rawURL)
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		defer close(f.done) // last, so a waiter finds the outcome recorded
+		f.keys, f.err = keys, err
+		if d.inflight[rawURL] != f {
+			return // abandoned: its cancellation says nothing about the URL
+		}
+		delete(d.inflight, rawURL)
+		if err != nil {
+			d.rememberFailureLocked(rawURL, err)
+			return
+		}
+		d.storeLocked(rawURL, &directoryEntry{keys: keys, fetched: d.now()})
+	}()
+	return f
+}
+
+// fetchRecovered turns a panic in a caller-supplied transport into an error.
+// The fetch has its own goroutine, where a panic would end the process instead
+// of reaching the HTTP server's recovery.
+func (d *directoryClient) fetchRecovered(ctx context.Context, rawURL string) (keys []resolvedKey, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			keys, err = nil, fmt.Errorf("webbotauth: directory fetch %q panicked: %v", rawURL, p)
+		}
+	}()
+	return d.fetch(ctx, rawURL)
+}
+
+// rememberFailureLocked records a failed fetch, dropping the oldest when full.
+// Caller holds d.mu.
+func (d *directoryClient) rememberFailureLocked(rawURL string, err error) {
+	if len(d.failures) >= maxRememberedFailures {
+		oldest, oldestAt := "", time.Time{}
+		for u, f := range d.failures {
+			if oldest == "" || f.at.Before(oldestAt) {
+				oldest, oldestAt = u, f.at
+			}
+		}
+		delete(d.failures, oldest)
+	}
+	d.failures[rawURL] = fetchFailure{err: err, at: d.now()}
 }
 
 // storeLocked caches a fetched directory. A directory no signature has verified
@@ -331,10 +443,10 @@ func checkDirectoryContentType(header string) error {
 	}
 	mediaType, _, err := mime.ParseMediaType(header)
 	if err != nil {
-		return fmt.Errorf("unparseable Content-Type %q", header)
+		return fmt.Errorf("unparseable Content-Type %.100q", header)
 	}
 	if !directoryContentTypes[strings.ToLower(mediaType)] {
-		return fmt.Errorf("Content-Type %q is not a key directory", mediaType)
+		return fmt.Errorf("Content-Type %.100q is not a key directory", mediaType)
 	}
 	return nil
 }
