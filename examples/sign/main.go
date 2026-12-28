@@ -35,9 +35,6 @@ func main() {
 	if err := signer.SignRequest(req); err != nil {
 		log.Fatal(err)
 	}
-	for _, h := range []string{"Signature-Agent", "Signature-Input", "Signature"} {
-		fmt.Printf("%s: %s\n", h, req.Header.Get(h))
-	}
 
 	// Re-verify what we just signed, as the receiving server would see it.
 	inbound := &httpsig.Request{
